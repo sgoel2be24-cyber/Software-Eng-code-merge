@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { api } from '../api/client.js'
 import { useApi, useMutation, useTicker } from '../hooks/useApi.js'
-import { FOOD_TYPE_LABEL, relative, minutesUntil, dateTimeOf } from '../lib/format.js'
+import { FOOD_TYPE_LABEL, minutesUntil, dateTimeOf } from '../lib/format.js'
 
 /**
  * Recipient's offer inbox — accept or decline a match.
