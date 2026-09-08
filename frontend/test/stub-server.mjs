@@ -49,10 +49,23 @@ function seedUser({ name, email, role, ...extra }) {
   return user
 }
 
-const admin = seedUser({ name: 'Admin', email: 'admin@test.local', role: 'ADMIN' })
-const donor = seedUser({ name: 'Hostel J Mess', email: 'donor@test.local', role: 'DONOR', phone: '+91 98555 40404' })
-const hope = seedUser({ name: 'Hope Shelter', email: 'hope@test.local', role: 'RECIPIENT', phone: '+91 98555 10101' })
-void admin; void donor; void hope
+// Same logins as the backend's own seed.ts, so whatever you learn here still
+// works once the real database is up. Coordinates are Patiala, not the
+// backend seed's Bengaluru — the project is Thapar/Patiala, and a donor posting
+// from Patiala can never match a recipient 1,900 km away.
+;[
+  { name: 'Asha (Admin)', email: 'admin@foodbridge.local', role: 'ADMIN' },
+  { name: 'Campus Cafeteria', email: 'donor@foodbridge.local', role: 'DONOR', phone: '+91-90000-00002' },
+  { name: 'Grand Restaurant', email: 'donor2@foodbridge.local', role: 'DONOR', phone: '+91-90000-00003' },
+  { name: 'Hope Shelter', email: 'hope@foodbridge.local', role: 'RECIPIENT', phone: '+91-90000-00011',
+    organizationType: 'SHELTER', servingCapacity: 100, serviceRadiusKm: 12, latitude: 30.3398, longitude: 76.3869 },
+  { name: 'Sunrise NGO', email: 'sunrise@foodbridge.local', role: 'RECIPIENT', phone: '+91-90000-00012',
+    organizationType: 'NGO', servingCapacity: 60, serviceRadiusKm: 12, latitude: 30.3221, longitude: 76.4009 },
+  { name: 'Green Plate Collective', email: 'green@foodbridge.local', role: 'RECIPIENT', phone: '+91-90000-00013',
+    organizationType: 'COMMUNITY_KITCHEN', servingCapacity: 60, serviceRadiusKm: 12, latitude: 30.3345, longitude: 76.3924 },
+  { name: 'Little Angels Home', email: 'angels@foodbridge.local', role: 'RECIPIENT', phone: '+91-90000-00015',
+    organizationType: 'ORPHANAGE', servingCapacity: 10, serviceRadiusKm: 10, latitude: 30.3122, longitude: 76.4041 },
+].forEach(seedUser)
 
 const notify = (user_id, type, message) =>
   db.notifications.push({ notification_id: id('nt'), user_id, type, message, sent_at: iso(), read: false })
@@ -353,6 +366,6 @@ createServer(async (req, res) => {
   }
 }).listen(PORT, () => {
   console.log(`\n  Stub of the Person B API on http://localhost:${PORT}`)
-  console.log(`  Seeded logins (any password ≥8 chars): admin@test.local · donor@test.local · hope@test.local`)
+  console.log('  Logins (password Password123!): admin@ / donor@ / hope@foodbridge.local')
   console.log(`  Not the project backend — verify against the real one.\n`)
 })

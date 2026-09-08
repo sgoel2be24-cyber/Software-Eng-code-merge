@@ -85,6 +85,12 @@ async function request(method, path, body, { auth = true } = {}) {
   if (!res.ok) {
     if (res.status === 401 && auth) { tokenStore.clear(); onUnauthenticated() }
     const e = payload?.error ?? { code: 'UNKNOWN', message: `Request failed (HTTP ${res.status}).` }
+    // A 5xx is the server's own fault, and its generic wording ("An unexpected
+    // error occurred") leaves the reader with nowhere to go. Say where the
+    // fault lies so nobody hunts for it in the form they just filled in.
+    if (res.status >= 500) {
+      e.message = `${e.message} This is a server-side fault, not something you did — check the API's logs and that its database is reachable.`
+    }
     throw new ApiError(e, res.status)
   }
   return payload
