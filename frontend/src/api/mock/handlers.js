@@ -42,12 +42,27 @@ export async function mockRequest(method, rawPath, body) {
 function route(db, method, seg, q, body) {
   const [head, id, sub] = seg
 
+  if (head === 'session') {
+    if (method === 'GET' && !id) return db.session
+    // Development affordance only. In production the role comes from the auth
+    // token and is not settable by the client.
+    if (method === 'POST' && id === 'role') {
+      if (!['donor', 'recipient', 'admin'].includes(body?.role)) fail('VALIDATION_FAILED', 'Unknown role.')
+      db.session.role = body.role
+      if (body.recipient_id) {
+        findRecipient(db, body.recipient_id)
+        db.session.recipient_id = body.recipient_id
+      }
+      return db.session
+    }
+  }
+
   if (head === 'donations') {
     if (method === 'POST' && !id) return createDonation(db, body)
-    if (method === 'GET' && !id) return { items: sortByCreated(db.donations) }
-    if (method === 'GET' && id && !sub) return withExpiry(db, findDonation(db, id))
+    if (method === 'GET' && !id) return { items: sortByCreated(visibleDonations(db)).map((d) => forViewer(db, d)) }
+    if (method === 'GET' && id && !sub) return forViewer(db, withExpiry(db, findDonation(db, id)))
     if (method === 'GET' && sub === 'events') return { items: eventsFor(db, id) }
-    if (method === 'POST' && sub === 'transitions') return doTransition(db, id, body)
+    if (method === 'POST' && sub === 'transitions') return forViewer(db, doTransition(db, id, body))
   }
 
   if (head === 'offers') {
@@ -59,6 +74,7 @@ function route(db, method, seg, q, body) {
   if (head === 'recipients') {
     if (method === 'POST' && !id) return registerRecipient(db, body)
     if (method === 'GET' && id === 'me') return findRecipient(db, db.session.recipient_id)
+    if (method === 'GET' && !id) return { items: db.recipients }
   }
 
   if (head === 'notifications') {
@@ -181,11 +197,39 @@ const TRANSITIONS = {
   COMPLETED: [], EXPIRED: [],
 }
 
+/**
+ * Who may perform each transition.
+ *
+ * The handover is two-sided by design: the donor confirms the food left (they
+ * verify the collector's code) and the recipient confirms it arrived. Letting
+ * either party drive both ends would make the pickup code decorative, so this
+ * is enforced on the server rather than by hiding a button.
+ */
+const TRANSITION_ACTOR = { PICKED_UP: 'donor', COMPLETED: 'recipient' }
+
+function authorizeTransition(db, d, to) {
+  const { role, id: userId, recipient_id } = db.session
+  if (role === 'admin') return
+
+  const isDonor = d.donor.id === userId
+  const isMatched = d.matched_recipient_id && d.matched_recipient_id === recipient_id
+  if (!(role === 'donor' && isDonor) && !(role === 'recipient' && isMatched))
+    fail('FORBIDDEN', 'This donation does not belong to you.')
+
+  const required = TRANSITION_ACTOR[to]
+  if (required && role !== required) {
+    fail('FORBIDDEN', required === 'donor'
+      ? 'Only the donor can confirm the handover.'
+      : 'Only the collecting organisation can confirm receipt.')
+  }
+}
+
 function doTransition(db, id, b) {
   const d = findDonation(db, id)
   const to = b?.to
   if (!TRANSITIONS[d.status]?.includes(to))
     fail('INVALID_TRANSITION', `A donation that is ${label(d.status)} cannot move to ${label(to)}.`)
+  authorizeTransition(db, d, to)
 
   if (to === 'PICKED_UP') {
     if (!b?.pickup_code) fail('VALIDATION_FAILED', 'Enter the pickup code.', { pickup_code: 'required' })
@@ -225,8 +269,15 @@ function withExpiry(db, d) {
 
 /* ------------------------------------------------------------------- offers */
 
+/**
+ * An organisation sees only the offers made to it. Without this filter a
+ * recipient can see — and answer — offers directed at a different organisation.
+ * The server is the only place this can be enforced.
+ */
 function listOffers(db, status) {
+  const { role, recipient_id } = db.session
   const items = db.offers
+    .filter((o) => (role === 'admin' ? true : o.recipient_id === recipient_id))
     .filter((o) => (status === 'ALL' ? true : o.response === status))
     .map((o) => ({ ...o, donation: db.donations.find((d) => d.id === o.donation_id) }))
     .filter((o) => o.donation)
@@ -236,6 +287,8 @@ function listOffers(db, status) {
 
 function respondToOffer(db, id, response, reason) {
   const offer = db.offers.find((o) => o.id === id) ?? fail('NOT_FOUND', 'Offer not found.')
+  if (db.session.role !== 'admin' && offer.recipient_id !== db.session.recipient_id)
+    fail('FORBIDDEN', 'This offer was made to a different organisation.')
   if (offer.response !== 'PENDING') fail('INVALID_TRANSITION', 'You have already responded to this offer.')
   if (new Date(offer.responds_by) < now()) { offer.response = 'TIMEOUT'; fail('OFFER_EXPIRED', 'This offer timed out and has been passed on.') }
 
@@ -348,6 +401,32 @@ function metricsTtm(db) {
 }
 
 /* ------------------------------------------------------------------- helpers */
+
+/**
+ * Which donations the caller is allowed to see. The contract says GET
+ * /api/donations is "scoped to caller"; this is that rule.
+ */
+function visibleDonations(db) {
+  const { role, id, recipient_id } = db.session
+  if (role === 'admin') return db.donations
+  if (role === 'recipient') return db.donations.filter((d) => d.matched_recipient_id === recipient_id)
+  return db.donations.filter((d) => d.donor.id === id)
+}
+
+/**
+ * Redacts fields the caller must not receive.
+ *
+ * The pickup code is held by the collecting organisation and read out at the
+ * handover; the donor types it in to verify. Sending the code to the donor as
+ * well would make that verification meaningless, so the donor never receives
+ * it. The server is the only place this can be enforced.
+ */
+function forViewer(db, d) {
+  const { role, recipient_id } = db.session
+  if (role === 'admin') return d
+  if (role === 'recipient' && d.matched_recipient_id === recipient_id) return d
+  return { ...d, pickup_code: null }
+}
 
 const findDonation = (db, id) => db.donations.find((d) => d.id === id) ?? fail('NOT_FOUND', 'Donation not found.')
 const findRecipient = (db, id) => db.recipients.find((r) => r.id === id) ?? fail('NOT_FOUND', 'Recipient not found.')

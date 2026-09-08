@@ -1,6 +1,6 @@
 # FoodBridge — Frontend/Backend API Contract
 
-**Status:** v0.1 — proposed by Person A (frontend), pending sign-off by Person B (API).
+**Status:** v0.2 — proposed by Person A (frontend), pending sign-off by Person B (API).
 **Owner:** Hardik Pajiala (1024030119)
 **Consumers:** React frontend (`code/frontend`), Express API (`code/backend`).
 
@@ -81,10 +81,46 @@ POSTED    -> EXPIRED    (system, on deadline)
 MATCHED   -> ACCEPTED   (recipient accepts)
 MATCHED   -> POSTED     (recipient declines or times out -> re-match)
 MATCHED   -> EXPIRED    (system, on deadline)
-ACCEPTED  -> PICKED_UP  (donor confirms handover w/ pickup code)
+ACCEPTED  -> PICKED_UP  (DONOR only, with the pickup code)
 ACCEPTED  -> EXPIRED    (system, on deadline)
-PICKED_UP -> COMPLETED  (recipient confirms receipt)
+PICKED_UP -> COMPLETED  (RECIPIENT only)
 ```
+
+### The handover is two-sided, and the server must enforce it
+
+`PICKED_UP` may be written **only by the donor**, and `COMPLETED` **only by the
+matched recipient**. Neither party can drive both ends.
+
+This is not cosmetic. The collecting organisation holds the pickup code and reads
+it out on arrival; the donor types it in to confirm the food physically changed
+hands. If either side could perform both transitions — or if the donor were sent
+the code — the code would prove nothing and the two timestamps would stop being
+independent evidence.
+
+The frontend hides the controls that do not apply to the current role, but the
+client is not a security boundary. **Person B: enforce both rules server-side.**
+`403 FORBIDDEN` on violation.
+
+### Field visibility
+
+| Field | Donor | Matched recipient | Admin |
+|---|---|---|---|
+| `pickup_code` | **never** (`null`) | after `ACCEPTED` | yes |
+| `donor.phone` | own | after `ACCEPTED` | yes |
+| recipient contact | after `ACCEPTED` | own | yes |
+
+### Collection scoping
+
+`GET /api/donations` and `GET /api/offers` are scoped to the caller and must be
+filtered server-side, not in the browser:
+
+- **donor** — donations they posted
+- **recipient** — donations matched to their organisation; offers made to their
+  organisation
+- **admin** — everything
+
+A recipient must not be able to read, accept or decline an offer directed at a
+different organisation.
 
 ---
 
@@ -179,6 +215,17 @@ The client picks the icon and colour from `type`; the server never sends styling
 
 ## 3. Endpoints
 
+### Session
+
+| Method | Path | Body | Returns |
+|---|---|---|---|
+| `GET` | `/api/session` | — | `200` `{id, name, role, recipient_id}` |
+
+The role is derived from the authenticated principal. It is **not** settable by
+the client. (The frontend's mock exposes a `POST /api/session/role` switcher so
+one browser can walk both sides of a handover during development; that route
+must not exist in the real API.)
+
 ### Donations
 
 | Method | Path | Body | Returns |
@@ -271,4 +318,7 @@ Collected by the frontend after a donation reaches `COMPLETED`.
 
 ## Changelog
 
+- **v0.2** (2026-09-01) — added the session resource; specified collection
+  scoping, field visibility and the two-sided handover rule after building the
+  recipient's side of the flow surfaced that none of them were pinned down.
 - **v0.1** (2026-09-01) — initial draft from the UI's actual data needs.

@@ -15,8 +15,19 @@ const iso = (d) => new Date(d).toISOString()
 const minutesFromNow = (m) => iso(now().getTime() + m * 60000)
 const minutesAgo = (m) => iso(now().getTime() - m * 60000)
 
-let seq = 1000
-export const nextId = (prefix) => `${prefix}_${(seq++).toString(36)}`
+/**
+ * Opaque ids.
+ *
+ * A plain in-memory counter is not enough: it resets to its initial value on
+ * every page reload while the database survives in localStorage, so the ids
+ * handed out after a reload collide with ids already in use — and a lookup then
+ * silently returns the wrong record. Seeding from the clock keeps ids unique
+ * across reloads; the random suffix covers two calls inside the same
+ * millisecond. Ids stay opaque, which the contract requires.
+ */
+let seq = 0
+export const nextId = (prefix) =>
+  `${prefix}_${Date.now().toString(36)}${(seq++).toString(36)}${Math.random().toString(36).slice(2, 5)}`
 
 // Patiala-area localities with pre-resolved coordinates. The real system
 // geocodes server-side and caches results (proposal § Scalability); the mock
