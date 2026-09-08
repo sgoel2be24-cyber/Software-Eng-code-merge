@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client.js'
 import { relative } from '../lib/format.js'
 
-const POLL_MS = 20000 // matches the cadence agreed in API_CONTRACT.md § Notifications
+const POLL_MS = 20000
 
+/** Icon per backend NotificationType (backend/src/domain/enums.ts). */
 const ICON = {
-  OFFER_RECEIVED: '📥', OFFER_ACCEPTED: '✅', OFFER_DECLINED: '↩️',
-  PICKUP_CONFIRMED: '🤝', DONATION_COMPLETED: '🎉',
-  DONATION_EXPIRED: '⌛', VERIFICATION_UPDATED: '🛡️',
+  ADMIN_REVIEW_REQUIRED: '🛡️', DONATION_APPROVED: '✅', DONATION_REJECTED: '🚫',
+  NEW_ELIGIBLE_DONATION: '📥', MATCH_CREATED: '🤝', MATCH_ACCEPTED: '✅',
+  MATCH_REJECTED: '↩️', DONOR_AWAITING_MATCH: '⏳', PICKUP_SCHEDULED: '📦',
+  PICKUP_PICKED_UP: '🚚', REDISTRIBUTION_COMPLETED: '🎉', MATCH_EXPIRED: '⌛',
 }
 
 export function NotificationBell() {
@@ -20,8 +22,8 @@ export function NotificationBell() {
     let alive = true
     const poll = async () => {
       try {
-        const r = await api.listNotifications()
-        if (alive) { setItems(r.items); setUnread(r.unread) }
+        const r = await api.notifications()
+        if (alive) { setItems(r.notifications ?? []); setUnread(Number(r.unread ?? 0)) }
       } catch { /* a failed poll is not worth interrupting the user for */ }
     }
     poll()
@@ -29,7 +31,7 @@ export function NotificationBell() {
     return () => { alive = false; clearInterval(id) }
   }, [])
 
-  // Close on outside click and on Escape — a panel you can't dismiss is a trap.
+  // Close on outside click and on Escape — a panel you cannot dismiss is a trap.
   useEffect(() => {
     if (!open) return
     const onDown = (e) => { if (!wrapRef.current?.contains(e.target)) setOpen(false) }
@@ -40,9 +42,11 @@ export function NotificationBell() {
   }, [open])
 
   const markAllRead = async () => {
-    await api.readAllNotifications()
-    setItems((xs) => xs.map((n) => ({ ...n, read_at: n.read_at ?? new Date().toISOString() })))
-    setUnread(0)
+    try {
+      await api.markAllNotificationsRead()
+      setItems((xs) => xs.map((n) => ({ ...n, read: true })))
+      setUnread(0)
+    } catch { /* leave the badge as it was */ }
   }
 
   return (
@@ -66,14 +70,13 @@ export function NotificationBell() {
           {items.length === 0
             ? <p className="empty">Nothing yet.</p>
             : items.map((n) => (
-                <div key={n.id} className="notif" data-unread={!n.read_at}>
+                <div key={n.notification_id} className="notif" data-unread={!n.read}>
                   <span aria-hidden="true">{ICON[n.type] ?? '•'}</span>
                   <div style={{ flex: 1 }}>
-                    <div style={{ fontWeight: 600, fontSize: '.9375rem' }}>{n.title}</div>
-                    <div className="muted">{n.body}</div>
-                    <div className="muted" style={{ fontSize: '.75rem' }}>{relative(n.created_at)}</div>
+                    <div style={{ fontSize: '.9375rem' }}>{n.message}</div>
+                    <div className="muted" style={{ fontSize: '.75rem' }}>{relative(n.sent_at)}</div>
                   </div>
-                  {!n.read_at && <span className="notif-dot" aria-label="unread" />}
+                  {!n.read && <span className="notif-dot" aria-label="unread" />}
                 </div>
               ))}
         </div>

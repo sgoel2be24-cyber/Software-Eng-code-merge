@@ -81,7 +81,8 @@ a { color: var(--accent); }
   border-bottom: 1px solid var(--line);
   position: sticky; top: 0; z-index: 20;
 }
-.brand { font-weight: 700; letter-spacing: -0.01em; margin-right: auto; display: flex; align-items: center; gap: 8px; }
+.brand { font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+.topbar > .bell { margin-left: auto; }
 .brand-mark { width: 22px; height: 22px; border-radius: 6px; background: var(--accent); display: grid; place-items: center; color: var(--accent-ink); font-size: 13px; }
 
 .mode-chip {
@@ -274,3 +275,25 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* ------------------------------------------------------------------- auth */
+
+.auth-wrap { min-height: 100dvh; display: grid; place-items: center; padding: 24px 16px; }
+.auth-card { width: 100%; max-width: 420px; }
+
+/* Who is signed in, in the header. */
+.who { display: none; flex-direction: column; line-height: 1.2; margin-right: auto; }
+.who-name { font-size: 0.875rem; font-weight: 600; }
+.who-role {
+  font-size: 0.7rem; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-muted);
+}
+@media (min-width: 520px) { .who { display: flex; } }
+
+.banner[data-kind="warn"] {
+  background: var(--signal-soft); border-color: var(--signal); color: var(--signal);
+}
+
+/* Backend donation statuses. */
+.pill[data-status="PENDING_REVIEW"] { background: var(--signal-soft); color: var(--signal); }
+.pill[data-status="MATCHED"], .pill[data-status="SCHEDULED"] { background: var(--accent-soft); color: var(--accent); }
+.pill[data-status="REJECTED"], .pill[data-status="CANCELLED"] { background: var(--signal-soft); color: var(--signal); }

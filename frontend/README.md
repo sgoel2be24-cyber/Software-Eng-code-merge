@@ -12,31 +12,23 @@ npm run dev
 
 Opens on http://localhost:5173. **No backend is required** — see below.
 
-## Mock mode
+## Talking to the backend
 
-`VITE_API_MODE` in `.env` selects where API calls go:
+The client is built against the Person B backend (`docs/API.md` on the
+`person-b-backend-matching` branch). See [INTEGRATION.md](INTEGRATION.md) for how
+to run the two together, how to verify a server before trusting it, and what is
+still open on the backend side.
 
-| value | behaviour |
-|---|---|
-| `mock` (default) | Served by `src/api/mock/`. Fixture data, a simulated matcher, ~350 ms of fake latency. Runs entirely in the browser. |
-| `live` | Real `fetch` to `/api/*`, proxied to the Express server (`VITE_API_PROXY`, default `http://localhost:4000`). |
-
-Mock mode exists so the UI can be built, demoed and usability-tested before the
-Express API and the Python matching service are ready. Every mock endpoint
-mirrors [`../API_CONTRACT.md`](../API_CONTRACT.md) exactly. Switching to `live`
-is a one-line `.env` change — no component code changes.
-
-Mock state persists in `localStorage` under `fb.mockdb.v1`. To start over, clear
-site data, or run `localStorage.removeItem('fb.mockdb.v1')` in the console.
+There is no mock mode any more — every screen talks to a real API. When
+PostgreSQL is not available, `npm run stub` serves a test double of the same API
+on :3000.
 
 ## Layout
 
 ```
 src/
-  api/
-    client.js        Single entry point for every network call
-    mock/db.js       Fixture data + 3 weeks of seeded history for the dashboard
-    mock/handlers.js Mock implementations of every documented endpoint
+  api/client.js      Single entry point for every network call
+  context/Session.jsx  Who is signed in; JWT handling
   components/        Shared UI: shell, timeline, notifications, form fields
   pages/             One file per screen
   hooks/useApi.js    loading/error/data and mutation state

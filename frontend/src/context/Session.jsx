@@ -1,43 +1,73 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react'
-import { api } from '../api/client.js'
+import { api, tokenStore, setUnauthenticatedHandler } from '../api/client.js'
 
 /**
- * Who is using the app right now, and in what capacity.
+ * Who is signed in, and what they may do.
  *
- * Nearly every screen behaves differently for a donor, a recipient organisation
- * and an administrator — which tabs exist, which actions a donation offers, and
- * even which fields the API returns. Reading that from one place keeps the rule
- * in a single file instead of scattered role checks.
- *
- * Until Person B's authentication is wired up, the session comes from the mock.
- * The role switcher in the header is a development affordance and is labelled as
- * one; in production the role arrives with the auth token and cannot be changed
- * from the client.
+ * The backend hands out a JWT at /auth/login and /auth/register; every other
+ * call carries it. On boot we exchange a stored token for the profile via
+ * /auth/me, which also revalidates it — a token the server no longer accepts
+ * logs the user out rather than leaving them on a broken screen.
  */
 const SessionContext = createContext(null)
 
+/**
+ * /auth/login returns the user camelCased, /auth/me returns the database row
+ * in snake_case. Normalise here so no screen has to know which call it came
+ * from.
+ */
+function normalizeUser(u) {
+  if (!u) return null
+  return {
+    id: u.user_id ?? u.userId,
+    name: u.name,
+    email: u.email,
+    role: u.role,
+    phone: u.phone ?? null,
+    address: u.address ?? null,
+  }
+}
+
 export function SessionProvider({ children }) {
-  const [session, setSession] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const [user, setUser] = useState(null)
+  const [profile, setProfile] = useState(null)
+  const [booting, setBooting] = useState(true)
+
+  const signOut = useCallback(() => {
+    tokenStore.clear()
+    setUser(null)
+    setProfile(null)
+  }, [])
+
+  useEffect(() => { setUnauthenticatedHandler(() => { setUser(null); setProfile(null) }) }, [])
 
   useEffect(() => {
+    if (!tokenStore.get()) { setBooting(false); return }
     let alive = true
-    api.getSession()
-      .then((s) => alive && setSession(s))
-      .catch(() => alive && setSession(null))
-      .finally(() => alive && setLoading(false))
+    api.me()
+      .then((r) => { if (alive) { setUser(normalizeUser(r.user)); setProfile(r.profile ?? null) } })
+      .catch(() => { if (alive) signOut() })
+      .finally(() => { if (alive) setBooting(false) })
     return () => { alive = false }
+  }, [signOut])
+
+  const signIn = useCallback(async (email, password) => {
+    const r = await api.login(email, password)
+    tokenStore.set(r.token)
+    const me = await api.me()
+    setUser(normalizeUser(me.user))
+    setProfile(me.profile ?? null)
   }, [])
 
-  const switchRole = useCallback(async (role, recipientId) => {
-    const next = await api.setSessionRole(role, recipientId)
-    setSession(next)
+  const signUp = useCallback(async (payload) => {
+    const r = await api.register(payload)
+    tokenStore.set(r.token)
+    setUser(normalizeUser(r.user))
+    setProfile(r.profile ?? null)
   }, [])
-
-  if (loading) return <div className="skeleton" style={{ height: 200, margin: 16 }} aria-busy="true" />
 
   return (
-    <SessionContext.Provider value={{ session, switchRole }}>
+    <SessionContext.Provider value={{ user, profile, booting, signIn, signUp, signOut, setProfile }}>
       {children}
     </SessionContext.Provider>
   )
@@ -48,9 +78,3 @@ export function useSession() {
   if (!ctx) throw new Error('useSession must be used inside a SessionProvider')
   return ctx
 }
-
-export const ROLES = [
-  { value: 'donor', label: 'Donor' },
-  { value: 'recipient', label: 'Recipient' },
-  { value: 'admin', label: 'Admin' },
-]

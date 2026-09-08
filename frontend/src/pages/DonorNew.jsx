@@ -1,134 +1,105 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client.js'
-import { useMutation } from '../hooks/useApi.js'
 import { Field, Segmented } from '../components/Field.jsx'
-import { FOOD_TYPE_LABEL, toLocalInputValue } from '../lib/format.js'
+import { FOOD_TYPES } from '../lib/format.js'
 
-const FOOD_TYPES = ['VEG', 'NON_VEG', 'VEGAN', 'CONTAINS_EGG', 'CONTAINS_DAIRY']
-  .map((v) => ({ value: v, label: FOOD_TYPE_LABEL[v] }))
-
-/** Quick presets — a mess supervisor should not have to operate a date picker. */
-const DEADLINE_PRESETS = [
-  { value: 120, label: '2 hours' },
-  { value: 240, label: '4 hours' },
-  { value: 360, label: '6 hours' },
+const PLACES = [
+  ['Thapar Institute, Patiala', 30.3548, 76.3626],
+  ['Model Town, Patiala', 30.3398, 76.3869],
+  ['Urban Estate, Patiala', 30.3221, 76.4009],
+  ['Leela Bhawan, Patiala', 30.3345, 76.3924],
+  ['Tripuri, Patiala', 30.3122, 76.4041],
 ]
 
-const LOCALITIES = [
-  'Thapar Institute, Patiala', 'Model Town, Patiala', 'Urban Estate, Patiala',
-  'Leela Bhawan, Patiala', 'Tripuri, Patiala', 'Rajpura',
-]
+/** Tap targets beat a date picker on a phone. */
+const WINDOWS = [{ value: '2', label: '2 hours' }, { value: '4', label: '4 hours' }, { value: '6', label: '6 hours' }]
 
 /**
  * Donor submission form.
  *
- * Design constraint, quoted from the proposal: "a donor's entire obligation
- * must fit in one short form on a phone." So:
- *   - six inputs, no multi-step wizard, no account setup mid-flow
- *   - food type and deadline are tap targets, not dropdowns or date pickers
- *   - the only free-text fields are the description and the optional note
- *   - nothing is asked for that the system can derive (geocoding is server-side)
+ * The design constraint from the proposal is that a donor's entire obligation
+ * fits in one short form on a phone: five inputs, no wizard, and nothing asked
+ * for that the system can derive.
  */
 export function DonorNew() {
   const navigate = useNavigate()
-  const { mutate, busy, error, fieldErrors } = useMutation(api.createDonation)
-
-  const [foodType, setFoodType] = useState('VEG')
+  const [foodType, setFoodType] = useState('COOKED_VEG')
   const [description, setDescription] = useState('')
   const [servings, setServings] = useState('')
-  const [locality, setLocality] = useState(LOCALITIES[0])
-  const [presetMins, setPresetMins] = useState(240)
-  const [customDeadline, setCustomDeadline] = useState('')
-  const [notes, setNotes] = useState('')
-
-  const expiresAt = customDeadline
-    ? new Date(customDeadline).toISOString()
-    : new Date(Date.now() + presetMins * 60000).toISOString()
+  const [place, setPlace] = useState(PLACES[0][0])
+  const [hours, setHours] = useState('4')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(null)
 
   const onSubmit = async (e) => {
     e.preventDefault()
-    const r = await mutate({
-      food_type: foodType,
-      food_description: description,
-      servings: servings === '' ? NaN : Number(servings),
-      expires_at: expiresAt,
-      pickup_locality: locality,
-      notes: notes || undefined,
-    })
-    if (r.ok) navigate(`/donations/${r.data.id}?new=1`)
+    setBusy(true); setError(null)
+    const [pickupAddress, latitude, longitude] = PLACES.find(([p]) => p === place) ?? PLACES[0]
+    try {
+      const r = await api.createDonation({
+        foodType,
+        description: description.trim() || undefined,
+        quantityServings: servings === '' ? NaN : Number(servings),
+        pickupAddress, latitude, longitude,
+        expiresInHours: Number(hours),
+      })
+      navigate(`/donations/${r.donation.donation_id}?new=1`)
+    } catch (err) { setError(err) } finally { setBusy(false) }
   }
+
+  const fieldErr = (k) => error?.fields?.[k]
 
   return (
     <>
       <div className="page-head">
         <h1>Post surplus food</h1>
-        <p className="muted">Takes under a minute. We find a nearby organisation for you.</p>
+        <p className="muted">Takes under a minute. An administrator approves it, then we find a nearby organisation.</p>
       </div>
 
-      {error && !Object.keys(fieldErrors).length && (
+      {error && !Object.keys(error.fields ?? {}).length && (
         <div className="banner" data-kind="error" role="alert" style={{ marginBottom: 16 }}>{error.message}</div>
       )}
 
       <form className="stack-lg" onSubmit={onSubmit} noValidate>
         <div className="field">
-          <label id="ft-label">What kind of food?</label>
-          <Segmented name="Food type" options={FOOD_TYPES} value={foodType} onChange={setFoodType} />
+          <label>What kind of food?</label>
+          <Segmented name="Food type" value={foodType} onChange={setFoodType}
+            options={FOOD_TYPES.map(([value, label]) => ({ value, label }))} />
         </div>
 
-        <Field label="What is it?" htmlFor="desc"
+        <Field label="What is it?" htmlFor="description"
           hint="A short description is enough — e.g. rice, dal and vegetable curry"
-          error={fieldErrors.food_description}>
-          {(props) => (
-            <input {...props} value={description} onChange={(e) => setDescription(e.target.value)}
-              placeholder="Rice, dal, mixed vegetable curry" autoComplete="off" enterKeyHint="next" />
-          )}
+          error={fieldErr('description')}>
+          {(p) => <input {...p} value={description} onChange={(e) => setDescription(e.target.value)}
+            placeholder="Rice, dal, mixed vegetable curry" autoComplete="off" />}
         </Field>
 
-        <Field label="How many servings?" htmlFor="servings" error={fieldErrors.servings}>
-          {(props) => (
-            <input {...props} type="number" inputMode="numeric" min="1" step="1"
-              value={servings} onChange={(e) => setServings(e.target.value)} placeholder="60" />
-          )}
+        <Field label="How many servings?" htmlFor="quantityServings" error={fieldErr('quantityServings')}>
+          {(p) => <input {...p} type="number" inputMode="numeric" min="1" step="1"
+            value={servings} onChange={(e) => setServings(e.target.value)} placeholder="60" />}
         </Field>
 
-        <Field label="Where is it collected from?" htmlFor="locality" error={fieldErrors.pickup_locality}>
-          {(props) => (
-            <select {...props} value={locality} onChange={(e) => setLocality(e.target.value)}>
-              {LOCALITIES.map((l) => <option key={l} value={l}>{l}</option>)}
+        <Field label="Where is it collected from?" htmlFor="pickupAddress" error={fieldErr('pickupAddress')}>
+          {(p) => (
+            <select {...p} value={place} onChange={(e) => setPlace(e.target.value)}>
+              {PLACES.map(([name]) => <option key={name} value={name}>{name}</option>)}
             </select>
           )}
         </Field>
 
-        <div className="field" data-invalid={fieldErrors.expires_at ? 'true' : 'false'}>
+        <div className="field" data-invalid={fieldErr('expiresInHours') ? 'true' : 'false'}>
           <label>Collect within</label>
           <span className="hint">After this deadline the food is counted as wasted.</span>
-          <Segmented name="Collection window"
-            options={DEADLINE_PRESETS.map((p) => ({ value: String(p.value), label: p.label }))}
-            value={customDeadline ? '' : String(presetMins)}
-            onChange={(v) => { setPresetMins(Number(v)); setCustomDeadline('') }} />
-          <details style={{ marginTop: 4 }}>
-            <summary className="hint" style={{ cursor: 'pointer' }}>Pick an exact time instead</summary>
-            <input type="datetime-local" style={{ marginTop: 8 }}
-              min={toLocalInputValue(Date.now())}
-              value={customDeadline} onChange={(e) => setCustomDeadline(e.target.value)} />
-          </details>
-          {fieldErrors.expires_at && <span className="field-error" role="alert">{fieldErrors.expires_at}</span>}
+          <Segmented name="Collection window" options={WINDOWS} value={hours} onChange={setHours} />
+          {fieldErr('expiresInHours') && <span className="field-error" role="alert">{fieldErr('expiresInHours')}</span>}
         </div>
-
-        <Field label="Anything the collector should know?" htmlFor="notes"
-          hint="Optional — gate number, who to ask for, containers needed">
-          {(props) => (
-            <textarea {...props} value={notes} onChange={(e) => setNotes(e.target.value)}
-              placeholder="Ask for the mess supervisor at gate 2" />
-          )}
-        </Field>
 
         <button type="submit" className="btn-primary btn-block" disabled={busy}>
           {busy ? 'Posting…' : 'Post donation'}
         </button>
         <p className="hint" style={{ textAlign: 'center' }}>
-          Your phone number stays hidden until an organisation accepts.
+          Your contact details are shared only after an organisation accepts.
         </p>
       </form>
     </>

@@ -1,253 +1,326 @@
 #!/usr/bin/env node
 /**
- * Stub API server — a TEST DOUBLE, not the project's backend.
+ * Stub of the Person B backend — a TEST DOUBLE, not the project's backend.
  *
- * It exists for one reason: the React client's live mode has to be exercised
- * against real HTTP before the Express API is ready, otherwise the first time
- * anyone points the app at a real server is also the first time that code path
- * has ever run. It implements code/API_CONTRACT.md as literally as possible and
- * nothing else — no persistence, no auth, no real matching.
+ * It mirrors backend/src/routes/index.ts and the row shapes in
+ * backend/src/repositories/*, so the React client can be exercised over real
+ * HTTP without PostgreSQL/PostGIS installed. No persistence, tokens are opaque
+ * strings rather than real JWTs, and the matcher is a stand-in.
  *
- * The actual backend and matching engine are Person B's deliverable. Do not
- * build on this file.
+ * The real backend and matching engine are Person B's deliverable. Verify
+ * against that with `npm run check:contract` before believing anything here.
  *
- *   node test/stub-server.mjs [--port 4000]
+ *   node test/stub-server.mjs [--port 3000]
  */
 
 import { createServer } from 'node:http'
 
 const portIdx = process.argv.indexOf('--port')
-const PORT = Number(portIdx !== -1 ? process.argv[portIdx + 1] : 4000)
+const PORT = Number(portIdx !== -1 ? process.argv[portIdx + 1] : 3000)
 
 const iso = (d = new Date()) => new Date(d).toISOString()
-const minutes = (n) => iso(Date.now() + n * 60000)
+const hours = (n) => iso(Date.now() + n * 3600e3)
 let seq = 0
 const id = (p) => `${p}_${Date.now().toString(36)}${(seq++).toString(36)}`
 
+class HttpError extends Error {
+  constructor(status, code, message, details) {
+    super(message); this.status = status; this.code = code; this.details = details
+  }
+}
+const fail = (s, c, m, d) => { throw new HttpError(s, c, m, d) }
+
 // ------------------------------------------------------------------- state
 
-const db = {
-  session: { id: 'u_1', name: 'Hardik Pajiala', role: 'donor', recipient_id: 'rc_1' },
-  recipients: [
-    { id: 'rc_1', org_name: 'Seva Sadan Shelter', contact_name: 'R. Kaur', phone: '+91 98555 10101',
-      locality: 'Model Town, Patiala', service_radius_km: 8, daily_capacity_servings: 120,
-      accepts_food_types: ['VEG', 'CONTAINS_DAIRY'], has_refrigeration: false,
-      verification_status: 'APPROVED', trust_score: 0.92, servings_used_today: 40 },
-  ],
-  donations: [], events: [], offers: [], notifications: [], feedback: [],
-}
+const db = { users: [], donors: {}, recipients: {}, donations: [], reviews: [], matches: [], pickups: [], notifications: [], waitlist: [], tokens: {} }
 
-const GEO = { 'thapar institute, patiala': [30.3548, 76.3626], 'model town, patiala': [30.3398, 76.3869] }
-const geocode = (s) => GEO[String(s).trim().toLowerCase()] ?? [30.3548, 76.3626]
-
-const addEvent = (donation_id, from_status, to_status, note) =>
-  db.events.push({ id: id('ev'), donation_id, from_status, to_status, at: iso(), actor: 'system', note })
-
-const notify = (type, title, body, donation_id = null) =>
-  db.notifications.push({ id: id('nt'), type, title, body, donation_id, created_at: iso(), read_at: null })
-
-// ------------------------------------------------------------------ helpers
-
-class HttpError extends Error {
-  constructor(status, code, message, fields) {
-    super(message); this.status = status; this.code = code; this.fields = fields
+function seedUser({ name, email, role, ...extra }) {
+  const user = { user_id: id('u'), name, email, role, phone: extra.phone ?? null, address: null, created_at: iso() }
+  db.users.push(user)
+  if (role === 'RECIPIENT') {
+    db.recipients[user.user_id] = {
+      user_id: user.user_id, organization_type: extra.organizationType ?? 'SHELTER',
+      serving_capacity: extra.servingCapacity ?? 120, assigned_servings: 0,
+      service_radius_km: extra.serviceRadiusKm ?? 8,
+      latitude: extra.latitude ?? 30.3398, longitude: extra.longitude ?? 76.3869, active: true,
+    }
   }
-}
-const fail = (s, c, m, f) => { throw new HttpError(s, c, m, f) }
-const findDonation = (i) => db.donations.find((d) => d.id === i) ?? fail(404, 'NOT_FOUND', 'Donation not found.')
-
-const TRANSITIONS = {
-  POSTED: ['MATCHED', 'EXPIRED'], MATCHED: ['ACCEPTED', 'POSTED', 'EXPIRED'],
-  ACCEPTED: ['PICKED_UP', 'EXPIRED'], PICKED_UP: ['COMPLETED'], COMPLETED: [], EXPIRED: [],
-}
-const TRANSITION_ACTOR = { PICKED_UP: 'donor', COMPLETED: 'recipient' }
-
-function runMatcher(d) {
-  const eligible = db.recipients.filter((r) =>
-    r.verification_status === 'APPROVED' &&
-    r.accepts_food_types.includes(d.food_type) &&
-    r.daily_capacity_servings - r.servings_used_today >= d.servings)
-
-  if (!eligible.length) { d.match_state = 'WAITLISTED'; return }
-
-  const r = eligible[0]
-  db.offers.push({
-    id: id('of'), donation_id: d.id, recipient_id: r.id, rank: 1, score: 0.81,
-    score_components: { proximity: 0.9, urgency: 0.4, capacity_fit: 0.6, fairness: r.trust_score },
-    distance_km: 2.87, offered_at: iso(), responds_by: minutes(15), response: 'PENDING', responded_at: null,
-  })
-  d.status = 'MATCHED'
-  d.match_state = 'OFFERED'
-  d.current_offer = { recipient_name: r.org_name, expires_at: minutes(15) }
-  addEvent(d.id, 'POSTED', 'MATCHED', `Offered to ${r.org_name}`)
-  notify('OFFER_RECEIVED', `New offer: ${d.servings} servings`, `2.87 km away`, d.id)
+  if (role === 'DONOR') db.donors[user.user_id] = { user_id: user.user_id, donor_type: extra.donorType ?? 'MESS' }
+  return user
 }
 
-/** The donor never receives the pickup code — see API_CONTRACT.md § field visibility. */
-const forViewer = (d) =>
-  db.session.role === 'recipient' && d.matched_recipient_id === db.session.recipient_id
-    ? d : { ...d, pickup_code: null }
+const admin = seedUser({ name: 'Admin', email: 'admin@test.local', role: 'ADMIN' })
+const donor = seedUser({ name: 'Hostel J Mess', email: 'donor@test.local', role: 'DONOR', phone: '+91 98555 40404' })
+const hope = seedUser({ name: 'Hope Shelter', email: 'hope@test.local', role: 'RECIPIENT', phone: '+91 98555 10101' })
+void admin; void donor; void hope
 
-// ------------------------------------------------------------------- routes
+const notify = (user_id, type, message) =>
+  db.notifications.push({ notification_id: id('nt'), user_id, type, message, sent_at: iso(), read: false })
 
-function route(method, seg, query, body) {
-  const [head, a, b] = seg
+const userOf = (req) => {
+  const h = req.headers.authorization ?? ''
+  const t = h.startsWith('Bearer ') ? h.slice(7) : null
+  const uid = t ? db.tokens[t] : null
+  const u = db.users.find((x) => x.user_id === uid)
+  if (!u) fail(401, 'UNAUTHENTICATED', 'Sign in to continue.')
+  return u
+}
+const requireRole = (u, role) => { if (u.role !== role) fail(403, 'FORBIDDEN', `This action requires the ${role} role.`) }
 
-  if (head === 'session' && method === 'GET' && !a) return [200, db.session]
+const issueToken = (u) => { const t = id('tok'); db.tokens[t] = u.user_id; return t }
+const authShape = (u) => ({ userId: u.user_id, email: u.email, name: u.name, role: u.role })
+const profileOf = (u) => (u.role === 'DONOR' ? db.donors[u.user_id] : u.role === 'RECIPIENT' ? db.recipients[u.user_id] : null)
 
-  if (head === 'donations') {
-    if (method === 'POST' && !a) {
-      const f = {}
-      if (!body?.food_description?.trim()) f.food_description = 'Describe what the food is'
-      if (!Number.isInteger(body?.servings) || body.servings < 1) f.servings = 'Enter a whole number of servings'
-      if (!body?.pickup_locality?.trim()) f.pickup_locality = 'Where should it be collected from?'
-      if (!body?.expires_at) f.expires_at = 'Set a collection deadline'
-      else if (new Date(body.expires_at) <= new Date()) f.expires_at = 'Deadline must be in the future'
-      if (Object.keys(f).length) fail(400, 'VALIDATION_FAILED', 'Please fix the highlighted fields.', f)
+// --------------------------------------------------------------- matching
 
-      const [lat, lng] = geocode(body.pickup_locality)
-      const d = {
-        id: id('dn'), donor: { id: db.session.id, name: db.session.name, phone: null },
-        food_type: body.food_type ?? 'VEG', food_description: body.food_description.trim(),
-        servings: body.servings, expires_at: body.expires_at,
-        pickup_locality: body.pickup_locality.trim(), pickup_lat: lat, pickup_lng: lng,
-        status: 'POSTED', match_state: 'UNMATCHED', created_at: iso(),
-        photo_url: null, notes: body.notes ?? null, current_offer: null,
-        pickup_code: null, matched_recipient_id: null,
+function runCycle(strategy = 'greedy') {
+  const assignments = [], waitlisted = []
+  for (const d of db.donations.filter((x) => x.status === 'POSTED')) {
+    const already = db.matches.filter((m) => m.donation_id === d.donation_id && m.status === 'REJECTED')
+      .map((m) => m.recipient_id)
+    const cands = Object.values(db.recipients).filter((r) =>
+      r.active && !already.includes(r.user_id) &&
+      r.serving_capacity - r.assigned_servings >= d.quantity_servings)
+
+    if (!cands.length) { waitlisted.push({ donation_id: d.donation_id, reason: 'no eligible recipient' }); db.waitlist.push({ donation_id: d.donation_id, reason: 'no eligible recipient' }); continue }
+
+    const r = cands[0]
+    const match = {
+      match_id: id('m'), donation_id: d.donation_id, recipient_id: r.user_id,
+      recipient_name: db.users.find((u) => u.user_id === r.user_id)?.name,
+      score: 0.81, distance_km: 2.87,
+      urgency_score: 0.4, proximity_score: 0.9, capacity_score: 0.6,
+      status: 'PENDING', search_radius_km: r.service_radius_km,
+      expires_at: iso(Date.now() + 15 * 60000), created_at: iso(), responded_at: null,
+    }
+    db.matches.push(match)
+    d.status = 'MATCHED'
+    d.matched_at = iso()
+    assignments.push({ donationId: d.donation_id, recipientId: r.user_id, score: match.score })
+    notify(r.user_id, 'MATCH_CREATED', `New offer: ${d.quantity_servings} servings, 2.87 km away.`)
+    notify(d.donor_id, 'MATCH_CREATED', 'Your donation was offered to an organisation.')
+  }
+  return { strategy, assignments, waitlisted, explanations: [], expiredDonations: [], expiredMatches: [] }
+}
+
+// ------------------------------------------------------------------ routes
+
+function route(method, seg, query, body, req) {
+  const [a, b, c, d] = seg
+
+  if (a === 'health') return [200, { status: 'ok', service: 'foodbridge-backend-stub' }]
+
+  if (a === 'auth') {
+    if (b === 'register' && method === 'POST') {
+      const details = {}
+      if (!body?.name?.trim()) details.name = "'name' is required."
+      if (!body?.email?.trim()) details.email = "'email' is required."
+      if (!body?.password || body.password.length < 8) details.password = "'password' must be at least 8 characters."
+      if (!['DONOR', 'RECIPIENT', 'ADMIN'].includes(body?.role)) details.role = "'role' must be DONOR, RECIPIENT or ADMIN."
+      if (Object.keys(details).length) fail(400, 'VALIDATION_ERROR', 'Please correct the highlighted fields.', details)
+      if (db.users.some((u) => u.email === body.email)) fail(409, 'EMAIL_IN_USE', 'That email is already registered.')
+      const u = seedUser(body)
+      return [201, { user: { ...authShape(u), phone: u.phone, address: u.address }, profile: profileOf(u), token: issueToken(u) }]
+    }
+    if (b === 'login' && method === 'POST') {
+      const u = db.users.find((x) => x.email === body?.email)
+      if (!u) fail(401, 'UNAUTHENTICATED', 'Invalid email or password.')
+      return [200, { user: authShape(u), token: issueToken(u) }]
+    }
+    if (b === 'me' && method === 'GET') { const u = userOf(req); return [200, { user: u, profile: profileOf(u) }] }
+    if (b === 'profile' && method === 'PATCH') { const u = userOf(req); Object.assign(u, body ?? {}); return [200, { user: u, profile: profileOf(u) }] }
+  }
+
+  if (a === 'donations') {
+    if (!b && method === 'POST') {
+      const u = userOf(req); requireRole(u, 'DONOR')
+      const details = {}
+      if (!body?.foodType) details.foodType = "'foodType' is required."
+      if (!Number.isInteger(body?.quantityServings) || body.quantityServings < 1)
+        details.quantityServings = "'quantityServings' must be a positive whole number."
+      if (!body?.expiresAt && !body?.expiresInHours) details.expiresInHours = 'Set a collection deadline.'
+      if (Object.keys(details).length) fail(400, 'VALIDATION_ERROR', 'Please correct the highlighted fields.', details)
+
+      const donation = {
+        donation_id: id('dn'), donor_id: u.user_id, donor_name: u.name,
+        food_type: body.foodType, description: body.description ?? null,
+        quantity_servings: body.quantityServings,
+        pickup_address: body.pickupAddress ?? null,
+        latitude: body.latitude ?? 30.3548, longitude: body.longitude ?? 76.3626,
+        submitted_at: iso(), posted_at: null, matched_at: null,
+        pickup_start: null, pickup_end: null,
+        expires_at: body.expiresAt ?? hours(body.expiresInHours ?? 4),
+        status: 'PENDING_REVIEW', created_at: iso(), updated_at: iso(),
       }
-      db.donations.push(d)
-      addEvent(d.id, null, 'POSTED', 'Listing created')
-      runMatcher(d)
-      return [201, forViewer(d)]
+      db.donations.push(donation)
+      db.users.filter((x) => x.role === 'ADMIN').forEach((ad) =>
+        notify(ad.user_id, 'ADMIN_REVIEW_REQUIRED', `${u.name} posted ${donation.quantity_servings} servings for review.`))
+      return [201, { donation, locationSource: body.latitude ? 'COORDINATES' : 'ADDRESS' }]
     }
-    if (method === 'GET' && !a) return [200, { items: db.donations.map(forViewer) }]
-    if (method === 'GET' && a && !b) return [200, forViewer(findDonation(a))]
-    if (method === 'GET' && b === 'events')
-      return [200, { items: db.events.filter((e) => e.donation_id === a)
-        .sort((x, y) => new Date(x.at) - new Date(y.at)) }]
-
-    if (method === 'POST' && b === 'transitions') {
-      const d = findDonation(a)
-      const to = body?.to
-      if (!TRANSITIONS[d.status]?.includes(to))
-        fail(409, 'INVALID_TRANSITION', `A donation that is ${d.status.toLowerCase()} cannot move to ${String(to).toLowerCase()}.`)
-      const required = TRANSITION_ACTOR[to]
-      if (required && db.session.role !== required && db.session.role !== 'admin')
-        fail(403, 'FORBIDDEN', required === 'donor'
-          ? 'Only the donor can confirm the handover.'
-          : 'Only the collecting organisation can confirm receipt.')
-      if (to === 'PICKED_UP') {
-        if (!body?.pickup_code) fail(400, 'VALIDATION_FAILED', 'Enter the pickup code.', { pickup_code: 'required' })
-        if (body.pickup_code.trim().toUpperCase() !== d.pickup_code)
-          fail(400, 'VALIDATION_FAILED', 'That pickup code does not match.', { pickup_code: 'incorrect code' })
-      }
-      const from = d.status
-      d.status = to
-      addEvent(d.id, from, to, null)
-      return [200, forViewer(d)]
+    if (b === 'mine' && method === 'GET') {
+      const u = userOf(req); requireRole(u, 'DONOR')
+      return [200, { donations: db.donations.filter((x) => x.donor_id === u.user_id).reverse() }]
     }
-  }
-
-  if (head === 'offers') {
-    if (method === 'GET' && !a) {
-      const want = query.get('status') ?? 'PENDING'
-      const items = db.offers
-        .filter((o) => db.session.role === 'admin' || o.recipient_id === db.session.recipient_id)
-        .filter((o) => want === 'ALL' || o.response === want)
-        .map((o) => ({ ...o, donation: db.donations.find((d) => d.id === o.donation_id) }))
-      return [200, { items }]
-    }
-    if (method === 'POST' && (b === 'accept' || b === 'decline')) {
-      const o = db.offers.find((x) => x.id === a) ?? fail(404, 'NOT_FOUND', 'Offer not found.')
-      if (o.recipient_id !== db.session.recipient_id && db.session.role !== 'admin')
-        fail(403, 'FORBIDDEN', 'This offer was made to a different organisation.')
-      if (o.response !== 'PENDING') fail(409, 'INVALID_TRANSITION', 'You have already responded to this offer.')
-      if (new Date(o.responds_by) < new Date()) { o.response = 'TIMEOUT'; fail(409, 'OFFER_EXPIRED', 'This offer timed out and has been passed on.') }
-
-      const d = findDonation(o.donation_id)
-      o.responded_at = iso()
-      if (b === 'accept') {
-        o.response = 'ACCEPTED'
-        const r = db.recipients.find((x) => x.id === o.recipient_id)
-        d.status = 'ACCEPTED'; d.match_state = 'ASSIGNED'
-        d.matched_recipient_id = r.id
-        d.pickup_code = 'K4T9QX'
-        d.donor.phone = '+91 98555 40404'
-        d.current_offer = null
-        addEvent(d.id, 'MATCHED', 'ACCEPTED', `Accepted by ${r.org_name}`)
-        notify('OFFER_ACCEPTED', 'Your donation was accepted', `${r.org_name} will collect it.`, d.id)
-      } else {
-        o.response = 'DECLINED'
-        d.status = 'POSTED'; d.match_state = 'UNMATCHED'; d.current_offer = null
-        addEvent(d.id, 'MATCHED', 'POSTED', 'Declined — returned to pool')
-      }
-      return [200, { offer: o, donation: forViewer(d) }]
-    }
-  }
-
-  if (head === 'recipients') {
-    if (method === 'GET' && !a) return [200, { items: db.recipients }]
-    if (method === 'GET' && a === 'me') return [200, db.recipients.find((r) => r.id === db.session.recipient_id)]
-    if (method === 'POST' && !a) {
-      const f = {}
-      if (!body?.org_name?.trim()) f.org_name = 'Organisation name is required'
-      if (!body?.locality?.trim()) f.locality = 'Service locality is required'
-      if (Object.keys(f).length) fail(400, 'VALIDATION_FAILED', 'Please fix the highlighted fields.', f)
-      const r = { id: id('rc'), ...body, verification_status: 'PENDING', trust_score: 0.5, servings_used_today: 0 }
-      db.recipients.push(r)
-      return [201, r]
-    }
-  }
-
-  if (head === 'notifications') {
-    if (method === 'GET' && !a)
-      return [200, { items: [...db.notifications].reverse(), unread: db.notifications.filter((n) => !n.read_at).length }]
-    if (method === 'POST' && a === 'read-all') {
-      db.notifications.forEach((n) => { n.read_at ??= iso() }); return [200, { unread: 0 }]
-    }
-    if (method === 'POST' && b === 'read') {
-      const n = db.notifications.find((x) => x.id === a) ?? fail(404, 'NOT_FOUND', 'Notification not found.')
-      n.read_at = iso(); return [200, n]
-    }
-  }
-
-  if (head === 'metrics') {
-    if (a === 'summary') {
-      const completed = db.donations.filter((d) => d.status === 'COMPLETED')
+    if (b && !c && method === 'GET') {
+      const u = userOf(req)
+      const donation = db.donations.find((x) => x.donation_id === b) ?? fail(404, 'NOT_FOUND', `Donation '${b}' not found.`)
+      if (u.role === 'DONOR' && donation.donor_id !== u.user_id)
+        fail(403, 'FORBIDDEN', 'Donors can only view their own donations.')
+      const matches = db.matches.filter((m) => m.donation_id === b)
       return [200, {
-        servings_redistributed: completed.reduce((s, d) => s + d.servings, 0),
-        donations_total: db.donations.length,
-        donations_completed: completed.length,
-        donations_expired: db.donations.filter((d) => d.status === 'EXPIRED').length,
-        rescue_rate: db.donations.length ? completed.length / db.donations.length : 0,
-        median_ttm_minutes: 17.5,
-        offer_acceptance_rate: 0.71,
-        mean_distance_km: 3.2,
-        clarity_score_mean: db.feedback.length
-          ? db.feedback.reduce((s, f) => s + f.score, 0) / db.feedback.length : null,
+        donation,
+        reviews: db.reviews.filter((r) => r.donation_id === b),
+        matches,
+        pickups: db.pickups.filter((p) => matches.some((m) => m.match_id === p.match_id)),
       }]
     }
-    if (a === 'ttm') return [200, { items: [{ bucket: iso().slice(0, 10), median_ttm_minutes: 17.5, n: 1 }] }]
+    if (c === 'cancel' && method === 'POST') {
+      const u = userOf(req); requireRole(u, 'DONOR')
+      const donation = db.donations.find((x) => x.donation_id === b) ?? fail(404, 'NOT_FOUND', 'Donation not found.')
+      if (donation.donor_id !== u.user_id) fail(403, 'FORBIDDEN', 'Only the owning donor can cancel this donation.')
+      if (!['PENDING_REVIEW', 'POSTED'].includes(donation.status))
+        fail(409, 'INVALID_STATE', `A donation that is ${donation.status} cannot be cancelled.`)
+      donation.status = 'CANCELLED'
+      return [200, { donation }]
+    }
   }
 
-  if (head === 'feedback' && a === 'clarity' && method === 'POST') {
-    if (!Number.isInteger(body?.score) || body.score < 1 || body.score > 5)
-      fail(400, 'VALIDATION_FAILED', 'Rating must be a whole number from 1 to 5.', { score: 'must be 1–5' })
-    db.feedback.push({ ...body, at: iso() })
-    return [201, { ok: true }]
+  if (a === 'admin') {
+    const u = userOf(req); requireRole(u, 'ADMIN')
+    if (b === 'donations' && c === 'pending') return [200, { donations: db.donations.filter((x) => x.status === 'PENDING_REVIEW') }]
+    if (b === 'donations' && d === 'review' && method === 'PATCH') {
+      const donation = db.donations.find((x) => x.donation_id === c) ?? fail(404, 'NOT_FOUND', 'Donation not found.')
+      if (donation.status !== 'PENDING_REVIEW') fail(409, 'ALREADY_REVIEWED', 'This donation has already been reviewed.')
+      const decision = body?.decision
+      if (!['APPROVED', 'REJECTED'].includes(decision))
+        fail(400, 'VALIDATION_ERROR', "'decision' must be APPROVED or REJECTED.", { decision: 'APPROVED | REJECTED' })
+      db.reviews.push({ review_id: id('rv'), donation_id: donation.donation_id, admin_id: u.user_id, decision, remarks: body?.remarks ?? null, reviewed_at: iso() })
+      if (decision === 'APPROVED') { donation.status = 'POSTED'; donation.posted_at = iso() } else donation.status = 'REJECTED'
+      notify(donation.donor_id, decision === 'APPROVED' ? 'DONATION_APPROVED' : 'DONATION_REJECTED',
+        decision === 'APPROVED' ? 'Your donation was approved and is now open for matching.' : `Your donation was rejected. ${body?.remarks ?? ''}`)
+      return [200, { donation, review: db.reviews.at(-1) }]
+    }
+    if (b === 'matching' && c === 'run' && method === 'POST') return [200, runCycle(body?.strategy)]
+    if (b === 'waitlist') return [200, { waitlist: db.waitlist }]
+  }
+
+  if (a === 'matches') {
+    const u = userOf(req)
+    if (b === 'inbox') { requireRole(u, 'RECIPIENT'); return [200, { matches: db.matches.filter((m) => m.recipient_id === u.user_id).reverse() }] }
+    if (b && c === 'accept' && method === 'POST') {
+      requireRole(u, 'RECIPIENT')
+      const m = db.matches.find((x) => x.match_id === b) ?? fail(404, 'NOT_FOUND', 'Match not found.')
+      if (m.recipient_id !== u.user_id) fail(403, 'FORBIDDEN', 'This match belongs to another recipient.')
+      if (m.status !== 'PENDING') fail(409, 'INVALID_STATE', 'You have already responded to this match.')
+      const donation = db.donations.find((x) => x.donation_id === m.donation_id)
+      m.status = 'ACCEPTED'; m.responded_at = iso()
+      db.recipients[u.user_id].assigned_servings += donation.quantity_servings
+      const donorUser = db.users.find((x) => x.user_id === donation.donor_id)
+      const pickup = {
+        pickup_id: id('pk'), match_id: m.match_id, scheduled_at: iso(Date.now() + 3600e3),
+        contact_details: `Donor: ${donorUser?.name} (${donorUser?.phone ?? 'no phone'}) | Recipient: ${u.name} (${u.phone ?? 'no phone'})`,
+        status: 'SCHEDULED', picked_up_at: null, completed_at: null, created_at: iso(),
+        donation_id: donation.donation_id, recipient_id: u.user_id,
+        food_type: donation.food_type, quantity_servings: donation.quantity_servings,
+        pickup_address: donation.pickup_address,
+      }
+      db.pickups.push(pickup)
+      notify(donation.donor_id, 'MATCH_ACCEPTED', `${u.name} accepted your donation.`)
+      return [200, { match: m, pickup }]
+    }
+    if (b && c === 'reject' && method === 'POST') {
+      requireRole(u, 'RECIPIENT')
+      const m = db.matches.find((x) => x.match_id === b) ?? fail(404, 'NOT_FOUND', 'Match not found.')
+      if (m.status !== 'PENDING') fail(409, 'INVALID_STATE', 'You have already responded to this match.')
+      m.status = 'REJECTED'; m.responded_at = iso()
+      const donation = db.donations.find((x) => x.donation_id === m.donation_id)
+      donation.status = 'POSTED'
+      notify(donation.donor_id, 'MATCH_REJECTED', 'A recipient declined. Re-matching your donation now.')
+      const cycle = runCycle()
+      return [200, { rematched: cycle.assignments.length > 0, newMatch: db.matches.at(-1), cycle }]
+    }
+    if (b && !c && method === 'GET') return [200, { match: db.matches.find((x) => x.match_id === b) ?? fail(404, 'NOT_FOUND', 'Match not found.') }]
+  }
+
+  if (a === 'pickups') {
+    const u = userOf(req)
+    if (b === 'mine') {
+      const mine = db.pickups.filter((p) => {
+        if (u.role === 'RECIPIENT') return p.recipient_id === u.user_id
+        const don = db.donations.find((x) => x.donation_id === p.donation_id)
+        return u.role === 'ADMIN' || don?.donor_id === u.user_id
+      })
+      return [200, { pickups: mine.reverse() }]
+    }
+    if (b && (c === 'picked-up' || c === 'complete') && method === 'POST') {
+      const p = db.pickups.find((x) => x.pickup_id === b) ?? fail(404, 'NOT_FOUND', 'Pickup not found.')
+      const donation = db.donations.find((x) => x.donation_id === p.donation_id)
+      if (c === 'picked-up') {
+        if (p.status !== 'SCHEDULED') fail(409, 'INVALID_TRANSITION', `A pickup that is ${p.status} cannot be marked picked up.`)
+        p.status = 'PICKED_UP'; p.picked_up_at = iso(); donation.status = 'PICKED_UP'
+        notify(donation.donor_id, 'PICKUP_PICKED_UP', 'Your donation has been collected.')
+      } else {
+        if (p.status !== 'PICKED_UP') fail(409, 'INVALID_TRANSITION', `A pickup that is ${p.status} cannot be completed.`)
+        p.status = 'COMPLETED'; p.completed_at = iso(); donation.status = 'COMPLETED'
+        db.recipients[p.recipient_id].assigned_servings -= donation.quantity_servings
+        notify(donation.donor_id, 'REDISTRIBUTION_COMPLETED', `${donation.quantity_servings} servings redistributed.`)
+      }
+      return [200, { pickup: p }]
+    }
+    if (b && !c && method === 'GET') return [200, { pickup: db.pickups.find((x) => x.pickup_id === b) ?? fail(404, 'NOT_FOUND', 'Pickup not found.') }]
+  }
+
+  if (a === 'notifications') {
+    const u = userOf(req)
+    const mine = db.notifications.filter((n) => n.user_id === u.user_id)
+    if (!b && method === 'GET') return [200, { notifications: [...mine].reverse(), unread: mine.filter((n) => !n.read).length }]
+    if (b === 'read-all' && method === 'POST') { mine.forEach((n) => { n.read = true }); return [200, { ok: true }] }
+    if (b && c === 'read' && method === 'PATCH') {
+      const n = mine.find((x) => x.notification_id === b) ?? fail(404, 'NOT_FOUND', 'Notification not found.')
+      n.read = true; return [200, { ok: true }]
+    }
+  }
+
+  if (a === 'impact' && b === 'summary') {
+    userOf(req)
+    const completed = db.donations.filter((x) => x.status === 'COMPLETED')
+    const meals = completed.reduce((s, x) => s + x.quantity_servings, 0)
+    const ttms = db.matches.filter((m) => m.status === 'ACCEPTED' && m.responded_at)
+      .map((m) => (new Date(m.responded_at) - new Date(m.created_at)) / 1000)
+    const median = ttms.length ? [...ttms].sort((x, y) => x - y)[Math.floor(ttms.length / 2)] : null
+    const reviewed = db.donations.filter((x) => x.status !== 'PENDING_REVIEW').length
+    const unmatched = db.donations.filter((x) => ['POSTED', 'EXPIRED'].includes(x.status)).length
+    const byDonor = new Map()
+    for (const x of completed) byDonor.set(x.donor_id, (byDonor.get(x.donor_id) ?? 0) + x.quantity_servings)
+    return [200, {
+      mealsRedistributed: meals,
+      completedDonations: completed.length,
+      wasteDivertedKg: Math.round(meals * 0.4 * 100) / 100,
+      wasteAssumptionKgPerServing: 0.4,
+      timeToMatch: {
+        avgSeconds: ttms.length ? Math.round(ttms.reduce((s, v) => s + v, 0) / ttms.length) : null,
+        medianSeconds: median == null ? null : Math.round(median),
+        samples: ttms.length,
+      },
+      unmatchedCount: unmatched,
+      unmatchedRate: reviewed ? Math.round((unmatched / reviewed) * 1000) / 1000 : 0,
+      waitlistedCount: db.waitlist.length,
+      expiredCount: db.donations.filter((x) => x.status === 'EXPIRED').length,
+      topDonors: [...byDonor.entries()].map(([donorId, m]) => ({
+        donorId, name: db.users.find((u) => u.user_id === donorId)?.name, meals: m,
+        donations: completed.filter((x) => x.donor_id === donorId).length,
+      })).sort((x, y) => y.meals - x.meals).slice(0, 5),
+    }]
   }
 
   fail(404, 'NOT_FOUND', `No route for ${method} /api/${seg.join('/')}`)
 }
 
-// ------------------------------------------------------------------- server
+// ------------------------------------------------------------------ server
 
 createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`)
-
-  // The browser calls this cross-origin when not going through the Vite proxy.
   res.setHeader('Access-Control-Allow-Origin', req.headers.origin ?? '*')
-  res.setHeader('Access-Control-Allow-Credentials', 'true')
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS')
   if (req.method === 'OPTIONS') { res.writeHead(204).end(); return }
@@ -255,7 +328,7 @@ createServer(async (req, res) => {
   let body
   if (req.method !== 'GET') {
     const chunks = []
-    for await (const c of req) chunks.push(c)
+    for await (const ch of req) chunks.push(ch)
     const raw = Buffer.concat(chunks).toString()
     if (raw) { try { body = JSON.parse(raw) } catch { body = undefined } }
   }
@@ -268,17 +341,18 @@ createServer(async (req, res) => {
   }
 
   try {
-    const [status, payload] = route(req.method, seg.slice(1), url.searchParams, body)
+    const [status, payload] = route(req.method, seg.slice(1), url.searchParams, body, req)
     res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(payload))
     console.log(`  ${req.method} ${url.pathname} -> ${status}`)
   } catch (e) {
     const status = e.status ?? 500
     const error = { code: e.code ?? 'INTERNAL', message: e.message }
-    if (e.fields) error.fields = e.fields
+    if (e.details) error.details = e.details
     res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error }))
     console.log(`  ${req.method} ${url.pathname} -> ${status} ${error.code}`)
   }
 }).listen(PORT, () => {
-  console.log(`\n  Stub API (test double) on http://localhost:${PORT}`)
-  console.log(`  Implements code/API_CONTRACT.md. Not the project backend.\n`)
+  console.log(`\n  Stub of the Person B API on http://localhost:${PORT}`)
+  console.log(`  Seeded logins (any password ≥8 chars): admin@test.local · donor@test.local · hope@test.local`)
+  console.log(`  Not the project backend — verify against the real one.\n`)
 })

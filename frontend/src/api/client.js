@@ -1,39 +1,47 @@
-import { mockRequest } from './mock/handlers.js'
+/**
+ * HTTP client for the FoodBridge backend (Person B).
+ *
+ * Endpoint names, field names and status values follow backend/src/routes and
+ * backend/src/domain/enums.ts. The backend answers with snake_case database
+ * rows, so that is what the components consume — no renaming layer, because a
+ * silent rename is where drift hides.
+ *
+ * Auth is a JWT from /auth/login or /auth/register, held in localStorage and
+ * sent as a Bearer token on every other call.
+ */
 
-const MODE = import.meta.env.VITE_API_MODE ?? 'mock'
-
-// Empty means same-origin: in development the Vite proxy forwards /api to the
-// Express server. A deployed frontend talking to an API on another host sets
-// this to that origin, e.g. https://foodbridge-api.onrender.com
 const BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/$/, '')
-
 const TIMEOUT_MS = Number(import.meta.env.VITE_API_TIMEOUT ?? 15000)
+const TOKEN_KEY = 'fb.token'
 
 export class ApiError extends Error {
-  constructor({ code, message, fields }, status) {
+  constructor({ code, message, details }, status) {
     super(message)
     this.code = code
-    this.fields = fields ?? {}
+    this.details = details ?? null
     this.status = status
+  }
+  /** Validation problems the backend reports per field, if it did. */
+  get fields() {
+    return this.details && typeof this.details === 'object' && !Array.isArray(this.details)
+      ? this.details : {}
   }
 }
 
-/**
- * Single entry point for every network call in the app.
- *
- * Components never call fetch() directly. That is what makes the mock/live
- * switch a one-line change instead of a refactor, and it is why the UI could be
- * finished and demoed before the Express API existed.
- *
- * Everything that can go wrong on a real network is turned into an ApiError
- * with a message worth showing a user. A raw "Failed to fetch" on screen tells
- * nobody anything.
- */
-async function request(method, path, body) {
-  if (MODE === 'mock') return mockRequest(method, path, body)
+export const tokenStore = {
+  get() { try { return localStorage.getItem(TOKEN_KEY) } catch { return null } },
+  set(t) { try { localStorage.setItem(TOKEN_KEY, t) } catch { /* private mode */ } },
+  clear() { try { localStorage.removeItem(TOKEN_KEY) } catch { /* private mode */ } },
+}
 
+/** Called when the server rejects our token, so the app can return to login. */
+let onUnauthenticated = () => {}
+export const setUnauthenticatedHandler = (fn) => { onUnauthenticated = fn }
+
+async function request(method, path, body, { auth = true } = {}) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+  const token = auth ? tokenStore.get() : null
 
   let res
   try {
@@ -41,34 +49,32 @@ async function request(method, path, body) {
       method,
       headers: {
         'Content-Type': 'application/json',
-        ...(token() ? { Authorization: `Bearer ${token()}` } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
-      credentials: 'include',
     })
   } catch (e) {
-    // fetch rejects only on network-level failure: server down, DNS, CORS,
-    // or our own abort. None of these produce a response to read.
+    // fetch rejects only on network-level failure: server down, DNS, CORS, or
+    // our own abort. None of these produce a response to read.
     throw new ApiError({
       code: e.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK_ERROR',
       message: e.name === 'AbortError'
         ? 'The server took too long to respond. Check your connection and try again.'
-        : 'Could not reach the server. Check your connection and try again.',
+        : 'Could not reach the server. Is the backend running?',
     }, 0)
   } finally {
     clearTimeout(timer)
   }
 
   const text = await res.text()
-
   let payload = null
   if (text) {
     try {
       payload = JSON.parse(text)
     } catch {
-      // A proxy or crashed server can answer with an HTML error page. Parsing
-      // that would throw a SyntaxError far from the cause, so name it here.
+      // A proxy or a crashed server answers with an HTML page. Parsing that
+      // would throw a SyntaxError far from the cause.
       throw new ApiError({
         code: 'BAD_RESPONSE',
         message: `The server returned an unreadable response (HTTP ${res.status}).`,
@@ -77,64 +83,52 @@ async function request(method, path, body) {
   }
 
   if (!res.ok) {
-    const e = payload?.error ?? {
-      code: 'UNKNOWN',
-      message: `Request failed (HTTP ${res.status}).`,
-    }
+    if (res.status === 401 && auth) { tokenStore.clear(); onUnauthenticated() }
+    const e = payload?.error ?? { code: 'UNKNOWN', message: `Request failed (HTTP ${res.status}).` }
     throw new ApiError(e, res.status)
   }
   return payload
 }
 
-function token() {
-  try {
-    return localStorage.getItem('fb.token')
-  } catch {
-    return null
-  }
-}
-
 export const api = {
-  // Session
-  getSession: () => request('GET', '/session'),
-  // Development affordance only — see API_CONTRACT.md. The real API derives the
-  // role from the auth token, so this route does not exist there.
-  setSessionRole: (role, recipient_id) => {
-    if (MODE !== 'mock') {
-      return Promise.reject(new ApiError(
-        { code: 'FORBIDDEN', message: 'Role switching is not available against the live API.' }, 403))
-    }
-    return request('POST', '/session/role', { role, recipient_id })
-  },
+  // ---- auth
+  login: (email, password) => request('POST', '/auth/login', { email, password }, { auth: false }),
+  register: (payload) => request('POST', '/auth/register', payload, { auth: false }),
+  me: () => request('GET', '/auth/me'),
+  updateProfile: (patch) => request('PATCH', '/auth/profile', patch),
 
-  // Donations
+  // ---- donations (donor)
   createDonation: (d) => request('POST', '/donations', d),
-  listDonations: () => request('GET', '/donations'),
-  getDonation: (id) => request('GET', `/donations/${id}`),
-  getEvents: (id) => request('GET', `/donations/${id}/events`),
-  transition: (id, to, extra) => request('POST', `/donations/${id}/transitions`, { to, ...extra }),
+  myDonations: () => request('GET', '/donations/mine'),
+  donationDetail: (id) => request('GET', `/donations/${id}`),
+  cancelDonation: (id) => request('POST', `/donations/${id}/cancel`),
 
-  // Offers
-  listOffers: (status = 'PENDING') => request('GET', `/offers?status=${status}`),
-  acceptOffer: (id) => request('POST', `/offers/${id}/accept`),
-  declineOffer: (id, reason) => request('POST', `/offers/${id}/decline`, { reason }),
+  // ---- matches (recipient)
+  matchInbox: () => request('GET', '/matches/inbox'),
+  matchDetail: (id) => request('GET', `/matches/${id}`),
+  acceptMatch: (id) => request('POST', `/matches/${id}/accept`),
+  rejectMatch: (id, reason) => request('POST', `/matches/${id}/reject`, reason ? { reason } : undefined),
 
-  // Recipients
-  registerRecipient: (d) => request('POST', '/recipients', d),
-  listRecipients: () => request('GET', '/recipients'),
-  getMyRecipient: () => request('GET', '/recipients/me'),
+  // ---- pickups
+  myPickups: () => request('GET', '/pickups/mine'),
+  markPickedUp: (id) => request('POST', `/pickups/${id}/picked-up`),
+  markCompleted: (id) => request('POST', `/pickups/${id}/complete`),
 
-  // Notifications
-  listNotifications: () => request('GET', '/notifications'),
-  readNotification: (id) => request('POST', `/notifications/${id}/read`),
-  readAllNotifications: () => request('POST', '/notifications/read-all'),
+  // ---- admin
+  pendingReview: () => request('GET', '/admin/donations/pending'),
+  reviewDetail: (id) => request('GET', `/admin/donations/${id}`),
+  reviewDonation: (id, decision, remarks) =>
+    request('PATCH', `/admin/donations/${id}/review`, { decision, ...(remarks ? { remarks } : {}) }),
+  runMatching: (strategy) => request('POST', '/admin/matching/run', strategy ? { strategy } : {}),
+  waitlist: () => request('GET', '/admin/waitlist'),
 
-  // Metrics
-  metricsSummary: () => request('GET', '/metrics/summary'),
-  metricsTtm: () => request('GET', '/metrics/ttm?bucket=day'),
+  // ---- notifications
+  notifications: () => request('GET', '/notifications'),
+  markNotificationRead: (id) => request('PATCH', `/notifications/${id}/read`),
+  markAllNotificationsRead: () => request('POST', '/notifications/read-all'),
 
-  // Feedback
-  submitClarity: (d) => request('POST', '/feedback/clarity', d),
+  // ---- impact
+  impactSummary: () => request('GET', '/impact/summary'),
+
+  health: () => request('GET', '/health', undefined, { auth: false }),
 }
-
-export const apiMode = MODE
